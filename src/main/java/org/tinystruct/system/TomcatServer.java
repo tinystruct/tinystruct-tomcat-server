@@ -32,10 +32,14 @@ import org.apache.tomcat.util.descriptor.web.FilterMap;
 import org.tinystruct.AbstractApplication;
 import org.tinystruct.ApplicationContext;
 import org.tinystruct.ApplicationException;
+import org.tinystruct.application.Container;
+import org.tinystruct.application.Variables;
 import org.tinystruct.data.component.Builder;
 import org.tinystruct.http.*;
 import org.tinystruct.http.Reforward;
 import org.tinystruct.http.Session;
+import org.tinystruct.http.SessionEvent;
+import org.tinystruct.http.SessionListener;
 import org.tinystruct.http.servlet.RequestBuilder;
 import org.tinystruct.http.servlet.ResponseBuilder;
 
@@ -68,6 +72,7 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
     private final Logger logger = Logger.getLogger(TomcatServer.class.getName());
     private boolean started = false;
     private Tomcat tomcat;
+    private SessionListener sessionListener;
 
     public TomcatServer() {
     }
@@ -197,6 +202,14 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
             // other request bypass this filter and hit DefaultServlet directly.
             filterMap.addURLPattern("/*");
             ctx.addFilterMap(filterMap);
+
+            // Drop the per-session application clones when a session ends.
+            this.sessionListener = event -> {
+                if (event.getType() == SessionEvent.Type.DESTROYED && event.getSession() != null) {
+                    Container.getInstance().removeContext(event.getSession().getId());
+                }
+            };
+            SessionManager.getInstance().addListener(this.sessionListener);
 
             tomcat.start();
             this.started = true;
@@ -350,6 +363,11 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
                 tomcat = null;
             }
         }
+
+        if (sessionListener != null) {
+            SessionManager.getInstance().removeListener(sessionListener);
+            sessionListener = null;
+        }
     }
 
     @Action(value = "error", description = "Error page", mode = Action.Mode.HTTP_GET)
@@ -489,6 +507,17 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
 
         @Override
         public void service(HttpServletRequest request, HttpServletResponse response) throws IOException {
+            // Worker threads are reused across users, so request-scoped template variables must
+            // never survive a request (or be inherited from a previous one).
+            Variables.clear();
+            try {
+                doService(request, response);
+            } finally {
+                Variables.clear();
+            }
+        }
+
+        private void doService(HttpServletRequest request, HttpServletResponse response) throws IOException {
             request.setCharacterEncoding(charsetName);
             if (!isSSE(request)) {
                 response.setContentType("text/html;charset=" + charsetName);
@@ -649,8 +678,6 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
             try {
                 String query = request.getParameter("q");
                 if (query != null) {
-                    query = StringUtilities.htmlSpecialChars(query);
-
                     Method method = request.method();
                     Action.Mode mode = Action.Mode.fromName(method.name());
                     Object call = ApplicationManager.call(query, context, mode);
@@ -842,7 +869,6 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
          */
         private void handleRequest(String query, org.tinystruct.application.Context context, Request request, Response<HttpServletResponse, ServletOutputStream> response, Action.Mode mode) throws IOException, ApplicationException {
             // Handle request
-            query = StringUtilities.htmlSpecialChars(query);
             Object message = ApplicationManager.call(query, context, mode);
             if (message != null) {
                 if (message instanceof byte[] bytes) {
@@ -935,7 +961,7 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
 
         @Override
         public void stop() {
-            SSEPushManager.getInstance().shutdown();
+            SSEPushManager.shutdownIfInitialized();
             System.out.println("Stopping...");
         }
 

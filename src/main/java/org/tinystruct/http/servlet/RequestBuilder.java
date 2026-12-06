@@ -31,7 +31,7 @@ public class RequestBuilder extends RequestWrapper<HttpServletRequest, ServletIn
     private final SessionManager manager = SessionManager.getInstance();
     private final Headers headers = new Headers();
     private final Cookie[] cookies;
-    private final Session memorySession;
+    private Session memorySession;
     private final boolean secure;
     private Version version;
     private Method method;
@@ -110,6 +110,22 @@ public class RequestBuilder extends RequestWrapper<HttpServletRequest, ServletIn
     @Override
     public Session getSession() {
         return memorySession;
+    }
+
+    /**
+     * Replaces the current session id with a new one, keeping the session attributes. The servlet
+     * container issues the new id and sends the new {@code JSESSIONID} cookie. Call it on
+     * privilege change, for example after login, before the response is committed.
+     */
+    @Override
+    public Session regenerateSession() {
+        String oldId = memorySession.getId();
+        String newId = this.request.changeSessionId();
+        Session fresh = manager.getSession(newId, true);
+        memorySession.getAttributes().forEach(fresh::setAttribute);
+        manager.removeSession(oldId);
+        memorySession = fresh;
+        return fresh;
     }
 
     @Override

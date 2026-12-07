@@ -642,6 +642,14 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
                 }
 
                 String query = _request.getParameter("q");
+                // With clean URLs enabled, /user/42 routes like /?q=user/42 when no q is given.
+                if ((query == null || query.isEmpty())
+                        && "enabled".equalsIgnoreCase(this.settings.get("default.url_rewrite"))) {
+                    String path = request.getServletPath() + (request.getPathInfo() != null ? request.getPathInfo() : "");
+                    if (path.length() > 1) {
+                        query = path.substring(1);
+                    }
+                }
                 if (query != null) {
                     Action.Mode mode = Action.Mode.fromName(request.getMethod());
                     handleRequest(query, context, _request, _response, mode);

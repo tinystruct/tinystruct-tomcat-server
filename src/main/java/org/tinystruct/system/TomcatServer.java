@@ -32,6 +32,7 @@ import org.apache.tomcat.util.descriptor.web.FilterMap;
 import org.tinystruct.AbstractApplication;
 import org.tinystruct.ApplicationContext;
 import org.tinystruct.ApplicationException;
+import org.tinystruct.application.ActionRegistry;
 import org.tinystruct.application.Container;
 import org.tinystruct.application.Variables;
 import org.tinystruct.data.component.Builder;
@@ -45,6 +46,7 @@ import org.tinystruct.http.servlet.ResponseBuilder;
 
 import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Argument;
+import org.tinystruct.system.util.ServerExecutorFactory;
 import org.tinystruct.system.util.StringUtilities;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
@@ -63,6 +65,8 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -73,6 +77,7 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
     private boolean started = false;
     private Tomcat tomcat;
     private SessionListener sessionListener;
+    private ExecutorService virtualThreadExecutor;
 
     public TomcatServer() {
     }
@@ -87,7 +92,8 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
             @Argument(key = "http.proxyHost", description = "Proxy host for http"),
             @Argument(key = "http.proxyPort", description = "Proxy port for http"),
             @Argument(key = "https.proxyHost", description = "Proxy host for https"),
-            @Argument(key = "https.proxyPort", description = "Proxy port for https")
+            @Argument(key = "https.proxyPort", description = "Proxy port for https"),
+            @Argument(key = "server-virtual-threads", description = "Enable virtual threads (Java 21+, default: false)")
     }, example = "bin/dispatcher start --import org.tinystruct.system.TomcatServer --server-port 777", mode = Action.Mode.CLI)
     @Override
     public void start() throws ApplicationException {
@@ -136,6 +142,18 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
             if (getContext().getAttribute("--server-port") != null && !getContext().getAttribute("--server-port").toString().trim().isEmpty()) {
                 webPort = Integer.parseInt(getContext().getAttribute("--server-port").toString());
             }
+
+            if (getContext().getAttribute("--server-virtual-threads") != null) {
+                settings.set(ServerExecutorFactory.VIRTUAL_THREADS_KEY,
+                        getContext().getAttribute("--server-virtual-threads").toString());
+            }
+        }
+
+        if (getConfiguration() != null) {
+            String vt = getConfiguration().get(ServerExecutorFactory.VIRTUAL_THREADS_KEY);
+            if (vt != null && !vt.trim().isEmpty()) {
+                settings.set(ServerExecutorFactory.VIRTUAL_THREADS_KEY, vt);
+            }
         }
 
         System.out.println(ApplicationManager.call("--logo", null, Action.Mode.CLI));
@@ -150,8 +168,13 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
         // below would launch a server with no connector listening on any port.
         Connector connector = tomcat.getConnector();
         connector.setPort(webPort);
-        // To enable virtual threads for request processing, uncomment:
-        // connector.getProtocolHandler().setExecutor(Executors.newVirtualThreadPerTaskExecutor());
+        if (ServerExecutorFactory.isVirtualThreadsEnabled(settings)) {
+            this.virtualThreadExecutor = ServerExecutorFactory.newVirtualThreadPerTaskExecutor();
+            if (this.virtualThreadExecutor != null) {
+                connector.getProtocolHandler().setExecutor(this.virtualThreadExecutor);
+                logger.info("Virtual threads enabled for Tomcat connector (server.virtual_threads=true)");
+            }
+        }
         Host host = tomcat.getHost();
         host.setConfigClass(DefaultContextConfig.class.getName());
         host.setAutoDeploy(false);
@@ -368,6 +391,9 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
             SessionManager.getInstance().removeListener(sessionListener);
             sessionListener = null;
         }
+
+        ServerExecutorFactory.shutdownQuietly(this.virtualThreadExecutor, 5);
+        this.virtualThreadExecutor = null;
     }
 
     @Action(value = "error", description = "Error page", mode = Action.Mode.HTTP_GET)
@@ -479,6 +505,7 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
         private Charset writerCharset;
         private Configuration<String> settings;
         private String path;
+        private volatile ExecutorService asyncExecutor;
 
 
         @Override
@@ -652,6 +679,50 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
                 }
                 if (query != null) {
                     Action.Mode mode = Action.Mode.fromName(request.getMethod());
+                    org.tinystruct.application.Action action = (context.getAttribute("--help") == null)
+                            ? ActionRegistry.getInstance().getAction(query, mode)
+                            : null;
+                    if (action != null && action.isAsync() && request.isAsyncSupported()
+                            && !ServerExecutorFactory.isVirtualThreadsEnabled(settings)) {
+                        final String asyncQuery = query;
+                        final jakarta.servlet.AsyncContext asyncContext = request.startAsync();
+                        try {
+                            getOrCreateAsyncExecutor().execute(() -> {
+                                Variables.clear();
+                                try {
+                                    Object message = ApplicationManager.execute(action, asyncQuery, context, mode);
+                                    writeActionResponse(message, _response);
+                                } catch (ApplicationException e) {
+                                    try {
+                                        handleApplicationException(_request, _response, e);
+                                    } catch (ApplicationException ex) {
+                                        logger.log(Level.SEVERE, ex.getMessage(), ex);
+                                    }
+                                } catch (IOException e) {
+                                    logger.log(Level.WARNING, "Error writing async response", e);
+                                } finally {
+                                    try {
+                                        asyncContext.complete();
+                                    } catch (Exception ignore) {
+                                    }
+                                    Variables.clear();
+                                }
+                            });
+                            return;
+                        } catch (RejectedExecutionException ex) {
+                            logger.log(Level.WARNING, "Async executor saturated; executing on worker thread: " + asyncQuery, ex);
+                            try {
+                                Object message = ApplicationManager.execute(action, asyncQuery, context, mode);
+                                writeActionResponse(message, _response);
+                            } finally {
+                                try {
+                                    asyncContext.complete();
+                                } catch (Exception ignore) {
+                                }
+                            }
+                            return;
+                        }
+                    }
                     handleRequest(query, context, _request, _response, mode);
                 } else {
                     handleDefaultPage(context, _response);
@@ -875,9 +946,28 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
          * @param mode
          * @throws IOException if an I/O error occurs
          */
+        private ExecutorService getOrCreateAsyncExecutor() {
+            ExecutorService current = this.asyncExecutor;
+            if (current == null) {
+                synchronized (this) {
+                    current = this.asyncExecutor;
+                    if (current == null) {
+                        current = ServerExecutorFactory.createServerExecutor(
+                                settings, 0, "tinystruct-tomcat-async-", false);
+                        this.asyncExecutor = current;
+                    }
+                }
+            }
+            return current;
+        }
+
         private void handleRequest(String query, org.tinystruct.application.Context context, Request request, Response<HttpServletResponse, ServletOutputStream> response, Action.Mode mode) throws IOException, ApplicationException {
             // Handle request
             Object message = ApplicationManager.call(query, context, mode);
+            writeActionResponse(message, response);
+        }
+
+        private void writeActionResponse(Object message, Response<HttpServletResponse, ServletOutputStream> response) throws IOException {
             if (message != null) {
                 if (message instanceof byte[] bytes) {
                     response.addHeader(Header.CONTENT_LENGTH.name(), String.valueOf(bytes.length));
@@ -970,6 +1060,8 @@ public class TomcatServer extends AbstractApplication implements Bootstrap {
         @Override
         public void stop() {
             SSEPushManager.shutdownIfInitialized();
+            ServerExecutorFactory.shutdownQuietly(this.asyncExecutor, 5);
+            this.asyncExecutor = null;
             System.out.println("Stopping...");
         }
 
